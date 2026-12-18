@@ -98,3 +98,24 @@ test('SBC: mesma carta com outro ID do FUTBIN (mesma nota, não especial) serve'
   const strict = ab.sbcTarget({ definitionId: 50331648 + 12345, name: 'Delanghe', rating: 67 }, 'X', 400, 1);
   assert.equal(ab.mismatchReason(base, strict), 'outra versão da carta', 'Galeria continua exigindo a versão exata');
 });
+
+test('SBC: liga cada jogador da solução a uma carta (ID exato ou mesma nota), cada carta uma vez', () => {
+  const players = [
+    { definitionId: 1001, rating: 65, name: 'Obi' },
+    { definitionId: 1002, rating: 67, name: 'Pizzignacco' },
+    { definitionId: 1003, rating: 65, name: 'Mannini' },
+  ];
+  const items = [
+    { id: 1, definitionId: 1001 + 16777216 * 3, rating: 65 },
+    { id: 2, definitionId: 1002, rating: 67 },
+    { id: 3, definitionId: 1003 + 16777216 * 3, rating: 70 },
+    { id: 4, definitionId: 1003 + 50331648, rating: 65, special: true },
+  ];
+  const m = ab.matchSbcCards(players, items);
+  assert.equal(m.get(1001).id, 1);
+  assert.equal(m.get(1002).id, 2);
+  assert.equal(m.has(1003), false, 'nota diferente e especial não servem');
+  const twice = ab.matchSbcCards([players[0], Object.assign({}, players[0])], [items[0]]);
+  assert.equal(twice.size, 1);
+  assert.ok(ab.sbcCardMatches(players[0], { definitionId: 1001 + 16777216, rating: 65 }));
+});

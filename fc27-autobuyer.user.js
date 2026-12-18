@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FC27 Autobuyer
 // @namespace    fc27-autobuyer
-// @version      1.16.0
+// @version      1.16.1
 // @description  Autobuyer para o Web App do EA SPORTS FC 27 Ultimate Team (uso pessoal, por sua conta e risco)
 // @match        https://www.ea.com/*ea-sports-fc/ultimate-team/web-app/*
 // @match        https://www.futbin.com/*
@@ -23,7 +23,7 @@
 
   // A EA só aceita preços em "degraus". Até 1.000 sobe de 50 em 50, até 10.000
   // de 100 em 100, e assim por diante.
-  const SCRIPT_VERSION = '1.16.0';
+  const SCRIPT_VERSION = '1.16.1';
 
   const PRICE_BANDS = [
     { upTo: 1000, step: 50 },
@@ -3334,6 +3334,8 @@
         if (!fn) return { success: false, status: 'o Web App não ofereceu a busca de conceitos', missing: true };
         const base = baseDefId(defId);
         const tries = defId !== base ? [{ maskedDefId: base, defId: [defId] }, { maskedDefId: base }] : [{ maskedDefId: base }];
+        let lastCount = 0;
+        let lastSample = '';
         for (const extra of tries) {
           const dto = new DTO();
           try { dto.type = 'player'; } catch (e) { /* só leitura */ }
@@ -3342,11 +3344,40 @@
           try { res = await observe(svc[fn](dto, 1), 15000); } catch (e) { return { success: false, status: e.message, method: fn }; }
           const list = findItemArray(res) || [];
           const items = list.map((raw) => ({ raw, it: toItem(raw) }));
+          lastCount = items.length;
+          lastSample = items.slice(0, 3).map((x) => (x.it.name || '?') + ' ' + (x.it.rating || '') + ' #' + x.it.definitionId).join(', ') || (list.length ? '' : shapeOf(res));
           const exact = items.find((x) => x.it.definitionId === defId) ||
             items.find((x) => baseDefId(x.it.definitionId || 0) === base && (!rating || x.it.rating === rating) && x.it.special !== true);
           if (exact) return { success: true, raw: exact.raw, method: fn };
         }
-        return { success: false, status: 'a busca de conceitos não trouxe essa carta', method: fn };
+        return { success: false, status: 'a busca de conceitos (' + fn + ') trouxe ' + lastCount + ' carta(s)' + (lastSample ? ', ex.: ' + lastSample : '') + ', nenhuma é essa', method: fn };
+      },
+
+      // Cartas do clube para os jogadores da solução: primeiro pelo ID exato,
+      // depois jogador a jogador (mesmo jogador e mesma nota servem).
+      async clubFind(players, lookup) {
+        const items = new Map();
+        let first;
+        try { first = await this.clubOwned(players.map((p) => p.definitionId), lookup); } catch (e) { first = { success: false, status: e.message, items: new Map() }; }
+        (first.items || new Map()).forEach((raw, id) => items.set(id, raw));
+        const svc = G('services') && G('services').Club;
+        const DTO = G('UTSearchCriteriaDTO');
+        if (!svc || typeof svc.search !== 'function' || !DTO) return Object.assign({}, first, { items });
+        const usedIds = new Set();
+        for (const p of players) {
+          if (items.has(p.definitionId)) continue;
+          const dto = new DTO();
+          try { dto.type = 'player'; } catch (e) { /* só leitura */ }
+          try { dto.maskedDefId = baseDefId(p.definitionId); } catch (e) { /* só leitura */ }
+          try { dto.count = 50; } catch (e) { /* só leitura */ }
+          let response;
+          try { response = await observe(svc.search(dto), 15000); } catch (e) { continue; }
+          const list = (findItemArray(response) || []).map(convert(lookup)).filter(Boolean);
+          const hit = list.find((it) => !usedIds.has(it.id) && sbcCardMatches(p, it));
+          if (hit) { items.set(p.definitionId, hit.raw); usedIds.add(hit.id); }
+          await new Promise((r) => setTimeout(r, 250));
+        }
+        return { success: first.success || items.size > 0, status: first.status, missing: first.missing, items, owned: new Set(items.keys()) };
       },
 
       async clubOwned(defIds, lookup) {
@@ -6100,19 +6131,18 @@
       try {
         const ids = s.players.map((p) => p.definitionId);
         const found = new Map();
-        let club;
-        try { club = await adapter.clubOwned(ids, deps.lookup); } catch (e) { club = { success: false, status: e.message, owned: new Set() }; }
-        club.owned.forEach((id) => found.set(id, 'no clube'));
         for (const w of ['unassigned', 'transfer']) {
           let r = null;
           try { r = await readPile(w); } catch (e) { r = null; }
           if (!r || !r.ok) continue;
-          r.items.forEach((it) => {
-            if (ids.includes(it.definitionId) && !found.has(it.definitionId)) found.set(it.definitionId, w === 'unassigned' ? 'em Não atribuídos' : 'na lista de transferências');
-          });
+          matchSbcCards(s.players.filter((p) => !found.has(p.definitionId)), r.items.filter((it) => it.tradeState !== 'active' && it.tradeState !== 'closed'))
+            .forEach((it, id) => found.set(id, w === 'unassigned' ? 'em Não atribuídos' : 'na lista de transferências'));
         }
+        let club;
+        try { club = await adapter.clubFind(s.players.filter((p) => !found.has(p.definitionId)), deps.lookup); } catch (e) { club = { success: false, status: e.message, items: new Map() }; }
+        (club.items || new Map()).forEach((raw, id) => { if (!found.has(id)) found.set(id, 'no clube'); });
         s.players.forEach((p) => {
-          p.owned = found.get(p.definitionId) || '';
+          p.owned = p.bought ? '' : found.get(p.definitionId) || '';
           if (p.owned) p.buy = false;
         });
         save();
@@ -6187,11 +6217,13 @@
           return;
         }
         const s = app.state.sbc;
-        const p = s && s.players.find((x) => x.definitionId === pu.definitionId && !x.bought);
+        const p = s && (s.players.find((x) => !x.bought && 'sbc-' + x.definitionId === pu.targetId) ||
+          s.players.find((x) => !x.bought && sbcCardMatches(x, pu)));
         if (p) {
           p.bought = true;
           p.itemId = pu.itemId;
           p.paid = pu.price;
+          p.boughtDefId = pu.definitionId;
           sbcBuying.delete(p.definitionId);
         }
         save();
@@ -6896,8 +6928,22 @@
       if (!s) return;
       if (engine.running) return win.alert('Pare o Sniper antes: os dois buscando juntos chamam a atenção da EA.');
       if (modBusy) return win.alert('Espere o módulo de ' + modBusy + ' terminar.');
+      // Antes de comprar: o que já está em Não atribuídos (de uma rodada
+      // anterior) não é comprado de novo.
+      try {
+        const un = await readPile('unassigned');
+        if (un && un.ok) {
+          const pend = s.players.filter((p) => p.buy && !p.owned && !p.bought);
+          const got = matchSbcCards(pend, un.items);
+          got.forEach((it, id) => {
+            const p = s.players.find((x) => x.definitionId === id);
+            if (p) { p.owned = 'em Não atribuídos'; p.buy = false; }
+          });
+          if (got.size) { sbcTrace(got.size + ' jogador(es) já estão em Não atribuídos: não vou comprar de novo.', 'info'); save(); renderSbc(); }
+        }
+      } catch (e) { /* segue sem conferir */ }
       const buy = s.players.filter((p) => p.buy && !p.owned && !p.bought);
-      if (!buy.length) return win.alert(s.players.some((p) => p.bought) ? 'Todos os marcados já foram comprados.' : 'Marque pelo menos um jogador para comprar.');
+      if (!buy.length) return win.alert(s.players.some((p) => p.bought || p.owned) ? 'Todos os marcados já foram comprados ou já estão com você.' : 'Marque pelo menos um jogador para comprar.');
       const bad = buy.filter((p) => !(p.max >= 200));
       if (bad.length) return win.alert('Informe quanto pagar (mínimo 200) por: ' + bad.map((p) => p.name).join(', ') + '.');
       const total = buy.reduce((n, p) => n + p.max, 0);
@@ -6950,20 +6996,19 @@
       try {
         const slots = adapter.sbcSlots(found.squad);
         sbcTrace('Desafio encontrado: ' + slots.length + ' vaga(s) (' + slots.map((x) => x.position || '?').join(', ') + ').', 'info');
-        const ids = s.players.map((p) => p.definitionId);
         // Cartas: compradas (Não atribuídos) e as que já estão no clube.
         const raws = new Map();
         const un = await readPile('unassigned').catch(() => null);
         if (un && un.ok) {
-          for (const it of un.items) {
-            if (!ids.includes(it.definitionId) || raws.has(it.definitionId) || !it.raw) continue;
+          const got = matchSbcCards(s.players, un.items.filter((it) => it.raw));
+          for (const [id, it] of got) {
             const mv = await adapter.moveToClub(it.raw);
             sbcTrace(it.name + ': ' + (mv.success ? 'mandei para o clube.' : 'não consegui mandar para o clube (erro ' + mv.status + '); tento usar assim mesmo.'), mv.success ? 'muted' : 'warn');
-            raws.set(it.definitionId, it.raw);
+            raws.set(id, it.raw);
             await sleepMs(400);
           }
         }
-        const club = await adapter.clubOwned(ids.filter((id) => !raws.has(id)), deps.lookup).catch(() => ({ items: new Map() }));
+        const club = await adapter.clubFind(s.players.filter((p) => !raws.has(p.definitionId)), deps.lookup).catch(() => ({ items: new Map() }));
         (club.items || new Map()).forEach((raw, id) => { if (!raws.has(id)) raws.set(id, raw); });
         const players = s.players.filter((p) => raws.has(p.definitionId)).map((p) => Object.assign({}, p, { raw: raws.get(p.definitionId) }));
         const missing = s.players.filter((p) => !raws.has(p.definitionId));
@@ -8154,6 +8199,26 @@
 
   // Distribui os jogadores da solução nas vagas do desafio: primeiro quem
   // tem a mesma posição da vaga, depois o resto nas vagas que sobrarem.
+  // A carta (do clube, comprada etc.) é o jogador da solução do FUTBIN?
+  // Vale o ID exato ou o mesmo jogador, mesma nota e não especial.
+  function sbcCardMatches(p, it) {
+    if (!p || !it || !(it.definitionId > 0)) return false;
+    if (it.definitionId === p.definitionId) return true;
+    return baseDefId(it.definitionId) === baseDefId(p.definitionId) && p.rating > 0 && it.rating === p.rating && it.special !== true;
+  }
+
+  // Liga cada jogador da solução a uma carta da lista (cada carta uma vez só).
+  function matchSbcCards(players, items) {
+    const used = new Set();
+    const out = new Map();
+    for (const p of players) {
+      const hit = (items || []).find((it) => !used.has(it.id || it) && it.definitionId === p.definitionId) ||
+        (items || []).find((it) => !used.has(it.id || it) && sbcCardMatches(p, it));
+      if (hit) { used.add(hit.id || hit); out.set(p.definitionId, hit); }
+    }
+    return out;
+  }
+
   function planSbcSlots(slots, players) {
     const free = players.slice();
     const out = [];
@@ -8558,7 +8623,7 @@
     learnPsPlusField, applyPsPlus, hasPsPlusFilter, psPlusMismatch, zoneInfo, zoneLabel,
     targetRemaining, targetDone, countLabel,
     ledgerKey, recordBuy, syncLedger, entryProfit, ledgerSummary, inPeriod, dayKey, dayRange, presetPeriod, dailyProfit, runBulkBids, collectWonBids, runBulkSell,
-    lowestBin, createMarketCache, clampDock, ptsCandidateTarget, candidatesFromList, playersOfRating, parsePlayersDb, ptsScore, ptsTotal, planPtsFromClub, ptsTarget, planSbcSlots, simplePosition, readPositionFilter, stepPrice, minPriceValues, targetLedgerStats, migrateLedger, recordWonBids, encodeSbc, decodeSbc, futbinImageId, parseSbcCards, sbcTarget, findPileMethod, pileFromUrl, itemFromJson, looksLikeItem, findItemArray, shapeOf, itemsFromPileJson, installPileCapture, readFlag, sellableStats,
+    lowestBin, createMarketCache, clampDock, ptsCandidateTarget, candidatesFromList, playersOfRating, parsePlayersDb, ptsScore, ptsTotal, planPtsFromClub, ptsTarget, planSbcSlots, simplePosition, readPositionFilter, stepPrice, minPriceValues, targetLedgerStats, migrateLedger, recordWonBids, encodeSbc, decodeSbc, futbinImageId, parseSbcCards, sbcTarget, sbcCardMatches, matchSbcCards, findPileMethod, pileFromUrl, itemFromJson, looksLikeItem, findItemArray, shapeOf, itemsFromPileJson, installPileCapture, readFlag, sellableStats,
     countdownText, engineWaitText, rarityName, rarityList, setRarityNames, exactCriteria, breakEvenPrice, galleryMaxBuy, splitCardLabel, futggDefId, galleryIdsFromUrl, readGalleryTexts, isGreenColor,
     bidParamKey, saveBidParams, encodeBackup, decodeBackup, bpmSuggestPrice, bpmSellable, bpmPriceCriteria, applyBpmMutation, reconcileBpmUnassigned, learnStorePacks, parsePackPurchase, isBpmPack, recordBpmPack, markBpmQuickSell, bpmRealized, bpmSummary, bpmPackRows, isPackUrl, summarizePackCapture, nextBidAmount, bidAmountFor, bidProblem, keepForChemStyle, cleanWatchList, planBids, watchStatus, groupSellable, sellPrices,
   };

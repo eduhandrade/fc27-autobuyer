@@ -88,3 +88,13 @@ test('montar elenco: cada jogador vai para a vaga da posição dele', () => {
   assert.equal(extra.match, false);
   assert.equal(ab.simplePosition('rcb'), 'CB');
 });
+
+test('SBC: mesma carta com outro ID do FUTBIN (mesma nota, não especial) serve', () => {
+  const t = Object.assign(ab.sbcTarget({ definitionId: 50331648 + 12345, name: 'Delanghe', rating: 67 }, 'X', 400, 1), { sameRatingOk: true });
+  const base = { kind: 'player', definitionId: 12345, rating: 67, special: false, positions: ['GK'] };
+  assert.equal(ab.mismatchReason(base, t), null);
+  assert.equal(ab.mismatchReason(Object.assign({}, base, { rating: 70 }), t), 'outra versão da carta');
+  assert.equal(ab.mismatchReason(Object.assign({}, base, { special: true, definitionId: 50331648 * 2 + 12345 }), t), 'outra versão da carta');
+  const strict = ab.sbcTarget({ definitionId: 50331648 + 12345, name: 'Delanghe', rating: 67 }, 'X', 400, 1);
+  assert.equal(ab.mismatchReason(base, strict), 'outra versão da carta', 'Galeria continua exigindo a versão exata');
+});

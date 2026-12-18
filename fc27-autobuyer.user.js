@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FC27 Autobuyer
 // @namespace    fc27-autobuyer
-// @version      1.15.4
+// @version      1.16.0
 // @description  Autobuyer para o Web App do EA SPORTS FC 27 Ultimate Team (uso pessoal, por sua conta e risco)
 // @match        https://www.ea.com/*ea-sports-fc/ultimate-team/web-app/*
 // @match        https://www.futbin.com/*
@@ -23,7 +23,7 @@
 
   // A EA só aceita preços em "degraus". Até 1.000 sobe de 50 em 50, até 10.000
   // de 100 em 100, e assim por diante.
-  const SCRIPT_VERSION = '1.15.4';
+  const SCRIPT_VERSION = '1.16.0';
 
   const PRICE_BANDS = [
     { upTo: 1000, step: 50 },
@@ -581,7 +581,13 @@
     }
     if (target.kind === 'player') {
       if (it.kind !== 'player') return 'não é jogador';
-      if (target.definitionId > 0 && it.definitionId !== target.definitionId) return 'outra versão da carta';
+      if (target.definitionId > 0 && it.definitionId !== target.definitionId) {
+        // SBC: mesmo jogador, mesma nota e não especial serve (o FUTBIN às
+        // vezes usa outro ID para a mesma carta).
+        const sameCard = target.sameRatingOk && it.definitionId > 0 && baseDefId(it.definitionId) === baseDefId(target.definitionId) &&
+          target.minRating > 0 && it.rating === target.minRating && it.special !== true;
+        if (!sameCard) return 'outra versão da carta';
+      }
       if (target.noSpecial && it.special === true) return 'carta especial';
       if (Array.isArray(c.rarities) && c.rarities.length && it.rarity != null && !c.rarities.includes(it.rarity)) return 'raridade diferente';
       const need = (want, got, article, noun) => {
@@ -3141,6 +3147,7 @@
         add('não atribuídos (' + (findPileMethod(item, 'unassigned') || '—') + ')', !!findPileMethod(item, 'unassigned'), false);
         add('lista de observação (' + (findPileMethod(item, 'watch') || '—') + ')', !!findPileMethod(item, 'watch'), true);
         add('limpar lista de observação (untarget)', methodNames(item).some((n) => /untarget|unwatch|remove.*watch/i.test(n)), false);
+        add('atletas conceito (' + (methodNames(item).filter((n) => /concept/i.test(n)).join(', ') || '—') + ')', methodNames(item).some((n) => /concept/i.test(n)), false);
         add('venda rápida (' + (methodNames(item).filter((n) => /discard|quick.?sell/i.test(n)).join(', ') || '—') + ')', methodNames(item).some((n) => /discard|quick.?sell/i.test(n)), false);
         const DTO = G('UTSearchCriteriaDTO');
         add('filtro de busca (UTSearchCriteriaDTO)', typeof DTO === 'function', true);
@@ -3316,6 +3323,32 @@
       },
 
       // Quais destas cartas (definitionId) já estão no clube.
+      // Atleta conceito (carta que você não tem, para comprar pelo SBC).
+      // Usa a busca de "conceito" do próprio Web App.
+      async conceptItem(defId, rating) {
+        const svc = G('services') && G('services').Item;
+        const DTO = G('UTSearchCriteriaDTO');
+        if (!svc || !DTO) return { success: false, status: 'Web App indisponível' };
+        const names = methodNames(svc).filter((n) => /concept/i.test(n));
+        const fn = names.find((n) => /search/i.test(n)) || names.find((n) => /request|get|load/i.test(n));
+        if (!fn) return { success: false, status: 'o Web App não ofereceu a busca de conceitos', missing: true };
+        const base = baseDefId(defId);
+        const tries = defId !== base ? [{ maskedDefId: base, defId: [defId] }, { maskedDefId: base }] : [{ maskedDefId: base }];
+        for (const extra of tries) {
+          const dto = new DTO();
+          try { dto.type = 'player'; } catch (e) { /* só leitura */ }
+          Object.keys(extra).forEach((k) => { try { dto[k] = extra[k]; } catch (e) { /* só leitura */ } });
+          let res;
+          try { res = await observe(svc[fn](dto, 1), 15000); } catch (e) { return { success: false, status: e.message, method: fn }; }
+          const list = findItemArray(res) || [];
+          const items = list.map((raw) => ({ raw, it: toItem(raw) }));
+          const exact = items.find((x) => x.it.definitionId === defId) ||
+            items.find((x) => baseDefId(x.it.definitionId || 0) === base && (!rating || x.it.rating === rating) && x.it.special !== true);
+          if (exact) return { success: true, raw: exact.raw, method: fn };
+        }
+        return { success: false, status: 'a busca de conceitos não trouxe essa carta', method: fn };
+      },
+
       async clubOwned(defIds, lookup) {
         const svc = G('services') && G('services').Club;
         const DTO = G('UTSearchCriteriaDTO');
@@ -6875,7 +6908,12 @@
       sbcBuying.clear();
       sbcTargets = buy.map((p) => {
         sbcBuying.add(p.definitionId);
-        return Object.assign(sbcTarget(p, s.name, p.max, now), { id: 'sbc-' + p.definitionId });
+        const t = Object.assign(sbcTarget(p, s.name, p.max, now), { id: 'sbc-' + p.definitionId, sameRatingOk: true });
+        // Busca pelo jogador (sem filtro de versão): o FUTBIN às vezes usa outro
+        // ID para a mesma carta. Na compra vale o ID exato ou a mesma nota.
+        delete t.criteria.defId;
+        delete t.criteria.level;
+        return t;
       });
       modBusy = 'SBC';
       sbcTraceLines = [];
@@ -6929,14 +6967,32 @@
         (club.items || new Map()).forEach((raw, id) => { if (!raws.has(id)) raws.set(id, raw); });
         const players = s.players.filter((p) => raws.has(p.definitionId)).map((p) => Object.assign({}, p, { raw: raws.get(p.definitionId) }));
         const missing = s.players.filter((p) => !raws.has(p.definitionId));
-        if (missing.length) sbcTrace('Não achei no clube/Não atribuídos: ' + missing.map((p) => p.name + ' ' + p.rating).join(', ') + '.', 'warn');
-        if (!players.length) { win.alert('Não achei nenhuma carta do SBC no clube nem em Não atribuídos.'); return; }
+        if (missing.length) {
+          sbcTrace('Não achei no clube/Não atribuídos: ' + missing.map((p) => p.name + ' ' + p.rating).join(', ') + '. Vou colocar como atleta conceito.', 'warn');
+          const failed = [];
+          for (const p of missing) {
+            let c;
+            try { c = await adapter.conceptItem(p.definitionId, p.rating); } catch (e) { c = { success: false, status: e.message }; }
+            if (c.success) {
+              players.push(Object.assign({}, p, { raw: c.raw, concept: true }));
+              sbcTrace('🧩 ' + p.name + ' ' + p.rating + ': colocado como atleta conceito (compre pelo SBC).', 'muted');
+            } else {
+              failed.push(p);
+              sbcTrace('❌ ' + p.name + ' ' + p.rating + ': não consegui o atleta conceito (' + c.status + ').', 'warn');
+            }
+            await sleepMs(500);
+          }
+          if (failed.length) sbcTrace('Sem conceito: ' + failed.map((p) => p.name).join(', ') + '. Essas vagas ficam vazias.', 'warn');
+        }
+        if (!players.length) { win.alert('Não achei nenhuma carta do SBC no clube, em Não atribuídos, nem como atleta conceito.'); return; }
         const plan = planSbcSlots(slots.length ? slots : players.map((p, i) => ({ index: i, position: p.position })), players);
         plan.forEach((x) => sbcTrace('Vaga ' + (x.index + 1) + (slots[x.index] && slots[x.index].position ? ' (' + slots[x.index].position + ')' : '') + ': ' +
-          x.player.name + ' ' + x.player.rating + (x.match ? '' : ' — posição diferente da solução'), x.match ? 'muted' : 'warn'));
+          x.player.name + ' ' + x.player.rating + (x.player.concept ? ' (conceito)' : '') + (x.match ? '' : ' — posição diferente da solução'), x.match ? 'muted' : 'warn'));
         const r = await adapter.sbcPlace(found, plan.map((x) => ({ index: x.index, raw: x.player.raw })));
         if (r.success) {
-          sbcTrace('✅ Elenco montado (' + plan.length + ' carta(s), via ' + r.method + (r.saved ? ', salvo' : '') + '). Se a tela não mudou, volte e abra o desafio de novo. Confira e envie você mesmo.', 'success');
+          const nc = plan.filter((x) => x.player.concept).length;
+          sbcTrace('✅ Elenco montado (' + plan.length + ' carta(s)' + (nc ? ', ' + nc + ' como conceito' : '') + ', via ' + r.method + (r.saved ? ', salvo' : '') + '). Se a tela não mudou, volte e abra o desafio de novo.' +
+            (nc ? ' Para comprar um conceito: toque nele no elenco → Comprar jogador (Buy Player).' : '') + ' Confira e envie você mesmo.', 'success');
           log('SBC: elenco montado com ' + plan.length + ' carta(s).', 'success');
         } else {
           sbcTrace('❌ Não consegui montar: ' + r.status + (r.method ? ' (via ' + r.method + ')' : '') + '. Monte à mão: as cartas já estão no clube.', 'error');

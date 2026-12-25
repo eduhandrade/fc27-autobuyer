@@ -119,3 +119,15 @@ test('SBC: liga cada jogador da solução a uma carta (ID exato ou mesma nota), 
   assert.equal(twice.size, 1);
   assert.ok(ab.sbcCardMatches(players[0], { definitionId: 1001 + 16777216, rating: 65 }));
 });
+
+test('conceito: descreve a busca do Web App e acha o campo do jogador', () => {
+  function Crit() { this.type = 'player'; this.maskedDefId = 231747; this.defId = []; this.count = 21; this.offset = 0; this.level = 'any'; this.maxBuy = 0; this.club = -1; }
+  const d = ab.describeArg(new Crit());
+  assert.equal(d.class, 'Crit');
+  assert.equal(d.keys.maskedDefId, 231747);
+  assert.equal(d.keys.defId, undefined, 'lista vazia não entra');
+  assert.equal(d.keys.club, undefined, '-1 não entra');
+  assert.deepEqual(ab.playerKeysOf(d), ['maskedDefId']);
+  assert.deepEqual(ab.playerKeysOf({ keys: { defIds: [50563427], count: 5000 } }), ['defIds']);
+  assert.deepEqual(ab.describeArg(1), { value: 1 });
+});

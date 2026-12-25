@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FC27 Autobuyer
 // @namespace    fc27-autobuyer
-// @version      1.16.1
+// @version      1.16.2
 // @description  Autobuyer para o Web App do EA SPORTS FC 27 Ultimate Team (uso pessoal, por sua conta e risco)
 // @match        https://www.ea.com/*ea-sports-fc/ultimate-team/web-app/*
 // @match        https://www.futbin.com/*
@@ -23,7 +23,7 @@
 
   // A EA só aceita preços em "degraus". Até 1.000 sobe de 50 em 50, até 10.000
   // de 100 em 100, e assim por diante.
-  const SCRIPT_VERSION = '1.16.1';
+  const SCRIPT_VERSION = '1.16.2';
 
   const PRICE_BANDS = [
     { upTo: 1000, step: 50 },
@@ -3325,6 +3325,43 @@
       // Quais destas cartas (definitionId) já estão no clube.
       // Atleta conceito (carta que você não tem, para comprar pelo SBC).
       // Usa a busca de "conceito" do próprio Web App.
+      // Guarda como o próprio Web App chama a busca de conceitos (quando você
+      // busca um jogador com "Concept" ligado na tela do SBC).
+      hookConceptSearch() {
+        const svc = G('services') && G('services').Item;
+        if (!svc) return null;
+        const fn = methodNames(svc).filter((n) => /concept/i.test(n)).find((n) => /search/i.test(n));
+        if (!fn || (svc[fn] && svc[fn].__fcabHooked)) return fn || null;
+        const original = svc[fn];
+        const self = this;
+        const wrapped = function () {
+          if (!self._conceptInternal) {
+            self.conceptCapture = { at: Date.now(), fn, args: Array.from(arguments).map(describeArg), live: arguments[0] };
+          }
+          return original.apply(this, arguments);
+        };
+        wrapped.__fcabHooked = true;
+        wrapped.__fcabOriginal = original;
+        svc[fn] = wrapped;
+        return fn;
+      },
+
+      conceptDiagnostic() {
+        const svc = G('services') && G('services').Item;
+        const names = svc ? methodNames(svc).filter((n) => /concept/i.test(n)) : [];
+        const lines = ['funções de conceito: ' + (names.join(', ') || 'nenhuma')];
+        names.forEach((n) => {
+          let src = '';
+          try { const f = svc[n].__fcabOriginal || svc[n]; src = String(f).replace(/\s+/g, ' ').slice(0, 700); } catch (e) { src = '?'; }
+          lines.push(n + ': ' + src);
+        });
+        const cap = this.conceptCapture;
+        lines.push(cap ? 'busca de conceito do Web App (' + new Date(cap.at).toLocaleTimeString('pt-BR') + '): ' + JSON.stringify(cap.args).slice(0, 1500)
+          : 'nenhuma busca de conceito do Web App capturada (faça uma: tela do SBC → buscar jogador → ligar "Concept" → digitar um nome → buscar)');
+        if (this.conceptLast) lines.push('última tentativa do bot: ' + this.conceptLast);
+        return lines.join('\n');
+      },
+
       async conceptItem(defId, rating) {
         const svc = G('services') && G('services').Item;
         const DTO = G('UTSearchCriteriaDTO');
@@ -3333,24 +3370,49 @@
         const fn = names.find((n) => /search/i.test(n)) || names.find((n) => /request|get|load/i.test(n));
         if (!fn) return { success: false, status: 'o Web App não ofereceu a busca de conceitos', missing: true };
         const base = baseDefId(defId);
-        const tries = defId !== base ? [{ maskedDefId: base, defId: [defId] }, { maskedDefId: base }] : [{ maskedDefId: base }];
-        let lastCount = 0;
-        let lastSample = '';
-        for (const extra of tries) {
+        // Montagens do filtro: primeiro copiando a busca de conceito que você
+        // fez no Web App (mesma classe e campos), depois os campos conhecidos.
+        const builds = [];
+        const cap = this.conceptCapture;
+        if (cap && cap.live && typeof cap.live === 'object') {
+          const pk = playerKeysOf(cap.args[0]);
+          if (pk.length) {
+            builds.push(() => {
+              let c;
+              try { c = new cap.live.constructor(); } catch (e) { c = {}; }
+              for (const k in cap.live) { try { if (typeof cap.live[k] !== 'function') c[k] = Array.isArray(cap.live[k]) ? cap.live[k].slice() : cap.live[k]; } catch (e) { /* só leitura */ } }
+              pk.forEach((k) => { try { c[k] = Array.isArray(cap.live[k]) ? [k === 'defId' ? defId : base] : base; } catch (e) { /* só leitura */ } });
+              return { criteria: c, rest: cap.args.slice(1).map((a) => a.value) };
+            });
+          }
+        }
+        const variants = [{ maskedDefId: base, defId: [defId] }, { maskedDefId: base }, { defId: [defId] }, { defId: [base] }];
+        variants.forEach((extra) => builds.push(() => {
           const dto = new DTO();
           try { dto.type = 'player'; } catch (e) { /* só leitura */ }
           Object.keys(extra).forEach((k) => { try { dto[k] = extra[k]; } catch (e) { /* só leitura */ } });
+          return { criteria: dto, rest: [1] };
+        }));
+        let lastCount = 0;
+        let lastSample = '';
+        for (const build of builds) {
+          const b = build();
           let res;
-          try { res = await observe(svc[fn](dto, 1), 15000); } catch (e) { return { success: false, status: e.message, method: fn }; }
+          this._conceptInternal = true;
+          try { res = await observe(svc[fn].apply(svc, [b.criteria].concat(b.rest)), 15000); } catch (e) { this._conceptInternal = false; this.conceptLast = 'erro: ' + e.message; return { success: false, status: e.message, method: fn }; }
+          this._conceptInternal = false;
           const list = findItemArray(res) || [];
           const items = list.map((raw) => ({ raw, it: toItem(raw) }));
           lastCount = items.length;
           lastSample = items.slice(0, 3).map((x) => (x.it.name || '?') + ' ' + (x.it.rating || '') + ' #' + x.it.definitionId).join(', ') || (list.length ? '' : shapeOf(res));
+          this.conceptLast = '#' + defId + ' → ' + lastCount + ' carta(s): ' + lastSample;
           const exact = items.find((x) => x.it.definitionId === defId) ||
             items.find((x) => baseDefId(x.it.definitionId || 0) === base && (!rating || x.it.rating === rating) && x.it.special !== true);
           if (exact) return { success: true, raw: exact.raw, method: fn };
+          await new Promise((r) => setTimeout(r, 250));
         }
-        return { success: false, status: 'a busca de conceitos (' + fn + ') trouxe ' + lastCount + ' carta(s)' + (lastSample ? ', ex.: ' + lastSample : '') + ', nenhuma é essa', method: fn };
+        const hint = this.conceptCapture ? '' : ' Dica: faça uma busca de conceito no Web App (tela do SBC → Concept) e tente de novo.';
+        return { success: false, status: 'a busca de conceitos (' + fn + ') trouxe ' + lastCount + ' carta(s)' + (lastSample ? ', ex.: ' + lastSample : '') + ', nenhuma é essa.' + hint, method: fn };
       },
 
       // Cartas do clube para os jogadores da solução: primeiro pelo ID exato,
@@ -4645,6 +4707,8 @@
             <button class="full price" data-act="sbcAssemble">🧩 Montar elenco no SBC</button>
             <p class="hint">Montar elenco: abra o desafio no Web App (a tela do elenco do SBC) e toque aqui. O bot coloca as cartas compradas e as que você já tem nas vagas e salva. Confira e envie você mesmo.</p>
             <div class="bidlog" data-el="sbcLog" hidden></div>
+            <button class="full" data-act="sbcConceptDiag">📋 Copiar diagnóstico dos atletas conceito</button>
+            <textarea data-el="sbcConceptText" rows="4" readonly hidden></textarea>
           </div>
           <button class="full no" data-act="sbcClearSol" data-el="sbcClearSol" hidden>🧹 Limpar solução importada</button>
           <button class="full" data-act="sbcLegacy" data-el="sbcLegacy" hidden>Tirar do Sniper os alvos de SBC antigos</button>
@@ -7609,6 +7673,13 @@
         if (a === 'ptsAssemble') ptsAssemble(act);
         if (a === 'sbcStop') { if (sbcEngine.running) sbcEngine.stop(); }
         if (a === 'sbcAssemble') sbcAssemble(act);
+        if (a === 'sbcConceptDiag') {
+          let t = '';
+          try { t = 'FC27 Autobuyer ' + SCRIPT_VERSION + ' · conceitos\n' + adapter.conceptDiagnostic(); } catch (e) { t = 'erro: ' + e.message; }
+          el('sbcConceptText').hidden = false;
+          el('sbcConceptText').value = t;
+          (async () => { try { await win.navigator.clipboard.writeText(t); log('Diagnóstico dos conceitos copiado. Mande no chat.', 'success'); } catch (e) { el('sbcConceptText').select(); } })();
+        }
         if (a === 'sbcResume') sbcResume();
         if (a === 'sbcLegacy') sbcClearLegacy();
         if (a === 'modStop') { modStop = true; log('Parando o módulo…', 'warn'); }
@@ -8199,6 +8270,36 @@
 
   // Distribui os jogadores da solução nas vagas do desafio: primeiro quem
   // tem a mesma posição da vaga, depois o resto nas vagas que sobrarem.
+  // Fotografia de um argumento do Web App (para o diagnóstico): classe e os
+  // campos preenchidos.
+  function describeArg(a) {
+    if (a == null || typeof a !== 'object') return { value: a };
+    const out = { class: (a.constructor && a.constructor.name) || 'Object', keys: {} };
+    let n = 0;
+    for (const k in a) {
+      if (n >= 50) break;
+      let v;
+      try { v = a[k]; } catch (e) { continue; }
+      if (typeof v === 'function' || v == null || v === '' || v === -1) continue;
+      if (Array.isArray(v)) { if (!v.length) continue; v = v.slice(0, 10); }
+      else if (typeof v === 'object') continue;
+      out.keys[k] = v;
+      n++;
+    }
+    return out;
+  }
+
+  // Campos do filtro que parecem guardar o jogador escolhido (número grande
+  // ou lista de números grandes), tirados da busca de conceito que você fez.
+  function playerKeysOf(desc) {
+    const keys = (desc && desc.keys) || {};
+    return Object.keys(keys).filter((k) => {
+      const v = keys[k];
+      if (Array.isArray(v)) return v.length > 0 && v.every((x) => typeof x === 'number' && x >= 1000);
+      return typeof v === 'number' && v >= 1000 && !/count|offset|page|min|max|price|bid|buy/i.test(k);
+    });
+  }
+
   // A carta (do clube, comprada etc.) é o jogador da solução do FUTBIN?
   // Vale o ID exato ou o mesmo jogador, mesma nota e não especial.
   function sbcCardMatches(p, it) {
@@ -8596,6 +8697,7 @@
       if (!adapter.ready()) return;
       clearInterval(timer);
       adapter.hookManualSearch((criteria, card) => ui.onCaptured(criteria, card));
+      try { adapter.hookConceptSearch(); } catch (e) { /* sem busca de conceitos */ }
       adapter.hookTransferList((items) => ui.syncFromTransferList(items, 'transfer'));
       if (loadChemStyles(adapter.localize())) ui.refreshFilters();
       try { if (setRarityNames(adapter.rarities())) ui.refreshFilters(); } catch (e) { /* sem nomes de raridade */ }
@@ -8623,7 +8725,7 @@
     learnPsPlusField, applyPsPlus, hasPsPlusFilter, psPlusMismatch, zoneInfo, zoneLabel,
     targetRemaining, targetDone, countLabel,
     ledgerKey, recordBuy, syncLedger, entryProfit, ledgerSummary, inPeriod, dayKey, dayRange, presetPeriod, dailyProfit, runBulkBids, collectWonBids, runBulkSell,
-    lowestBin, createMarketCache, clampDock, ptsCandidateTarget, candidatesFromList, playersOfRating, parsePlayersDb, ptsScore, ptsTotal, planPtsFromClub, ptsTarget, planSbcSlots, simplePosition, readPositionFilter, stepPrice, minPriceValues, targetLedgerStats, migrateLedger, recordWonBids, encodeSbc, decodeSbc, futbinImageId, parseSbcCards, sbcTarget, sbcCardMatches, matchSbcCards, findPileMethod, pileFromUrl, itemFromJson, looksLikeItem, findItemArray, shapeOf, itemsFromPileJson, installPileCapture, readFlag, sellableStats,
+    lowestBin, createMarketCache, clampDock, ptsCandidateTarget, candidatesFromList, playersOfRating, parsePlayersDb, ptsScore, ptsTotal, planPtsFromClub, ptsTarget, planSbcSlots, simplePosition, readPositionFilter, stepPrice, minPriceValues, targetLedgerStats, migrateLedger, recordWonBids, encodeSbc, decodeSbc, futbinImageId, parseSbcCards, sbcTarget, sbcCardMatches, matchSbcCards, describeArg, playerKeysOf, findPileMethod, pileFromUrl, itemFromJson, looksLikeItem, findItemArray, shapeOf, itemsFromPileJson, installPileCapture, readFlag, sellableStats,
     countdownText, engineWaitText, rarityName, rarityList, setRarityNames, exactCriteria, breakEvenPrice, galleryMaxBuy, splitCardLabel, futggDefId, galleryIdsFromUrl, readGalleryTexts, isGreenColor,
     bidParamKey, saveBidParams, encodeBackup, decodeBackup, bpmSuggestPrice, bpmSellable, bpmPriceCriteria, applyBpmMutation, reconcileBpmUnassigned, learnStorePacks, parsePackPurchase, isBpmPack, recordBpmPack, markBpmQuickSell, bpmRealized, bpmSummary, bpmPackRows, isPackUrl, summarizePackCapture, nextBidAmount, bidAmountFor, bidProblem, keepForChemStyle, cleanWatchList, planBids, watchStatus, groupSellable, sellPrices,
   };
